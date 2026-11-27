@@ -1,0 +1,20 @@
+--- a/reorder_buffer.sv
++++ b/reorder_buffer.sv
+@@ -140,7 +140,7 @@
+         for (int r = 0; r < 32; r = r + 1)
+             rebuild_rat_comb[r*PR_W +: PR_W] = committed_rat[r];
+         for (int k = 0; k < ROB_SIZE; k = k + 1) begin
+-            if (k[2:0] < new_count[2:0] &&
++            if ({1'b0, k[2:0]} < new_count &&
+                 e_valid[walk_slot[k]] &&
+                 (e_dst_arch[walk_slot[k]] != 5'd0))
+                 rebuild_rat_comb[e_dst_arch[walk_slot[k]]*PR_W +: PR_W] =
+@@ -157,7 +157,7 @@
+         rebuild_free_comb = ~committed_used;
+         rebuild_free_comb[0] = 1'b0;      // PR0 (x0) is never free.
+         for (int k = 0; k < ROB_SIZE; k = k + 1) begin
+-            if (k[2:0] < new_count[2:0] && e_valid[walk_slot[k]])
++            if ({1'b0, k[2:0]} < new_count && e_valid[walk_slot[k]])
+                 rebuild_free_comb[e_dst_pr[walk_slot[k]]] = 1'b0;
+         end
+     end

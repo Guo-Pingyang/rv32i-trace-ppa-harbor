@@ -1,0 +1,5 @@
+create_clock -name core -period 104 [get_ports clk]
+set_input_delay 1 -clock core [all_inputs -no_clocks]
+set_input_transition 0.1 [all_inputs -no_clocks]
+set_output_delay 1 -clock core [all_outputs]
+set_load 0.02 [all_outputs]

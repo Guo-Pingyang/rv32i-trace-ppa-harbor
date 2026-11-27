@@ -1,0 +1,11 @@
+read_verilog -sv design.sv
+hierarchy -check -top rv32i5
+proc; opt; check -assert
+flatten issue_queue/t:iq_slot_view
+opt; fsm; opt; memory; opt
+techmap; opt
+dfflibmap -liberty cells.lib
+abc -liberty cells.lib
+clean
+tee -o area.txt stat -liberty cells.lib
+write_verilog -noattr raw.v

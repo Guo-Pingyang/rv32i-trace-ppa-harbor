@@ -1,0 +1,5 @@
+{
+  "first_error": {"cycle": 246, "kind": "register", "reg": 2, "expected": 2779096485, "actual": 18},
+  "preceding_redirect_cycle": 178,
+  "explanation": "The recovery scan truncates the survivor count in both comparisons. At capacity, its three low bits are zero. The speculative mapping and the allocation set then both discard live destinations. A later allocation can alias the physical value of a committed register. Compare the extended index to the full-width count in both rebuild paths."
+}

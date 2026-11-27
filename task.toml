@@ -1,0 +1,39 @@
+schema_version = "1.4"
+multi_step_reward_strategy = "mean"
+artifacts = ["/app/rtl", "/app/diagnosis.json"]
+
+[task]
+name = "local/rv32i5-l3-trace-ppa"
+version = "2.2.3"
+description = "Diagnose a recorded retirement discrepancy, repair an out-of-order core and optimize its PPA."
+keywords = ["rv32i", "out-of-order", "register-renaming", "recovery", "energy"]
+
+[metadata]
+author = "Guo-Pingyang"
+difficulty = "hard"
+category = "chip-engineering"
+domain = "engineering-sciences"
+field = "computer-engineering"
+subfield = "digital-microarchitecture"
+tags = ["systemverilog", "iverilog", "yosys", "opensta", "sky130hd", "multi-step"]
+
+[environment]
+cpus = 4
+memory_mb = 8192
+storage_mb = 16384
+build_timeout_sec = 1200
+
+[agent]
+timeout_sec = 4500
+
+[verifier]
+environment_mode = "separate"
+timeout_sec = 2400
+
+[[steps]]
+name = "recovery"
+min_reward = 1.0
+
+[[steps]]
+name = "ppa"
+artifacts = ["/app/performance.json"]

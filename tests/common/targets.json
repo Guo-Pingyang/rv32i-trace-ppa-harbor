@@ -1,0 +1,14 @@
+{
+  "area_um2": {"zero": 560134.7136, "full": 515000},
+  "programs": {
+    "stream_test": {
+      "cycles": {"zero": 403, "full": 280},
+      "energy_nJ": {"zero": 216.75657959280002, "full": 145}
+    },
+    "version_test": {
+      "cycles": {"zero": 497, "full": 330},
+      "energy_nJ": {"zero": 268.3389652944, "full": 170}
+    }
+  },
+  "neutral_cycle_caps": {"straight": 151, "overlap_hold": 260, "rename_hold": 249}
+}

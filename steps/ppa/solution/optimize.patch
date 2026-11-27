@@ -1,0 +1,1421 @@
+--- a/rename_unit.sv
++++ b/rename_unit.sv
+@@ -1,77 +1,61 @@
+ // Register renaming + free list + dispatch.
+-// Owns the speculative RAT and the physical-register free list; the ROB owns
+-// the committed RAT and supplies the rebuilt RAT / free list on a squash.
++// The ROB provides the current mappings, including in-flight writers.
++// The ROB exposes the oldest free physical register for dispatch.
+ 
+ module rename_unit (
+     input  logic        clk,
+     input  logic        rst_n,
++    input  logic [PR_W-1:0] alloc_pr,
+     // From decode.
+     input  logic        dispatch_valid_in,
+     input  decode_t     dec_in,
+     // Backpressure.
+     input  logic        iq_full,
+     input  logic        rob_full,
++    input  logic        rob_empty,
+     input  logic        ecall_in_flight,
+     input  logic [2:0]  rob_tail,
+     // PRF ready vector (source ready bits).
+     input  logic [PR_COUNT-1:0] pr_ready,
+-    // Squash / rebuild from ROB.
++    // Register mappings and recovery from the ROB.
++    input  logic [PR_W-1:0] rs1_pr,
++    input  logic [PR_W-1:0] rs2_pr,
+     input  logic        squash_valid,
+-    input  logic [32*PR_W-1:0] rebuild_rat_packed,
+-    input  logic [PR_COUNT-1:0] rebuild_free,
+-    // Commit free (old_prd) from ROB.
+-    input  logic        commit_free_valid,
+-    input  logic [PR_W-1:0] commit_old_prd,
++    input  logic [15:0] squash_seq,
+     // Dispatch handshake to IQ.
+     output logic        dispatch_valid,
+     output dispatch_t   disp,
+     // Allocation info to ROB.
+-    output logic [4:0]  alloc_dst_arch,
+     output logic [PR_W-1:0] alloc_dst_pr,
+-    output logic [PR_W-1:0] alloc_old_prd,
+     output logic [31:0] alloc_pc,
+     output logic [31:0] alloc_insn,
+     output logic        alloc_is_store,
+     output logic        alloc_is_ecall,
+-    output logic        alloc_reg_write,
+-    output logic [15:0] alloc_seq,
+     // Allocation clears the destination PR ready bit.
+     output logic        alloc_clear_valid,
+     output logic [PR_W-1:0] alloc_clear_pr
+ );
+ 
+-    logic [PR_W-1:0] spec_rat [0:31];
+-    logic [PR_COUNT-1:0] pr_free;
+     logic [15:0] next_seq;
+ 
+     logic [PR_W-1:0] src1_pr;
+     logic [PR_W-1:0] src2_pr;
+     logic [PR_W-1:0] dst_pr;
+-    logic [PR_W-1:0] old_prd;
+-    logic [PR_W-1:0] alloc_pr;
+     logic        need_alloc;
+-    logic        no_free;
+     logic        dispatch_ready;
+ 
+-    assign src1_pr    = dec_in.uses_rs1 ? spec_rat[dec_in.rs1] : 6'd0;
+-    assign src2_pr    = dec_in.uses_rs2 ? spec_rat[dec_in.rs2] : 6'd0;
++    assign src1_pr    = dec_in.uses_rs1 ? rs1_pr : 6'd0;
++    assign src2_pr    = dec_in.uses_rs2 ? rs2_pr : 6'd0;
+     assign need_alloc = dec_in.reg_write && (dec_in.rd != 5'd0);
+ 
+-    always_comb begin
+-        alloc_pr = 6'd0;
+-        for (int i = PR_COUNT - 1; i >= 1; i = i - 1) begin
+-            if (pr_free[i])
+-                alloc_pr = i[PR_W-1:0];
+-        end
+-    end
+-
+-    assign no_free        = (alloc_pr == 6'd0);
+-    assign dispatch_ready = (!iq_full || dec_in.is_ecall) && !rob_full &&
+-                            !ecall_in_flight && (!need_alloc || !no_free);
+-    assign dispatch_valid = dispatch_valid_in && dispatch_ready;
++    // The IQ compares sequence tags as unsigned values. Drain the window
++    // before starting a new sequence so live tags never straddle wraparound.
++    assign dispatch_ready = (next_seq != 16'hffff) &&
++                            (!iq_full || dec_in.is_ecall) && !rob_full &&
++                            !ecall_in_flight;
++    assign dispatch_valid = dispatch_valid_in && dispatch_ready && !squash_valid;
+ 
+     assign dst_pr  = need_alloc ? alloc_pr : 6'd0;
+-    assign old_prd = need_alloc ? spec_rat[dec_in.rd] : 6'd0;
+ 
+     always_comb begin
+         disp.dec         = dec_in;
+@@ -85,39 +69,23 @@
+         disp.seq         = next_seq;
+     end
+ 
+-    assign alloc_dst_arch    = need_alloc ? dec_in.rd : 5'd0;
+     assign alloc_dst_pr      = dst_pr;
+-    assign alloc_old_prd     = old_prd;
+     assign alloc_pc          = dec_in.pc;
+     assign alloc_insn        = dec_in.insn;
+     assign alloc_is_store    = dec_in.is_store;
+     assign alloc_is_ecall    = dec_in.is_ecall;
+-    assign alloc_reg_write   = dec_in.reg_write;
+-    assign alloc_seq         = next_seq;
+     assign alloc_clear_valid = dispatch_valid && need_alloc;
+     assign alloc_clear_pr    = dst_pr;
+ 
+     always_ff @(posedge clk) begin
+-        if (!rst_n) begin
+-            for (int i = 0; i < 32; i = i + 1)
+-                spec_rat[i] <= i[PR_W-1:0];
+-            pr_free  <= {8'b1111_1111, 32'b0000_0000_0000_0000_0000_0000_0000_0000};
++        if (!rst_n)
+             next_seq <= 16'd0;
+-        end else if (squash_valid) begin
+-            for (int i = 0; i < 32; i = i + 1)
+-                spec_rat[i] <= rebuild_rat_packed[i*PR_W +: PR_W];
+-            pr_free <= rebuild_free;
+-        end else begin
+-            if (dispatch_valid) begin
+-                if (need_alloc) begin
+-                    spec_rat[dec_in.rd] <= dst_pr;
+-                    pr_free[dst_pr]     <= 1'b0;
+-                end
+-                next_seq <= next_seq + 16'd1;
+-            end
+-            if (commit_free_valid)
+-                pr_free[commit_old_prd] <= 1'b1;
+-        end
++        else if (squash_valid)
++            next_seq <= squash_seq + 16'd1;
++        else if (next_seq == 16'hffff && rob_empty)
++            next_seq <= 16'd0;
++        else if (dispatch_valid)
++            next_seq <= next_seq + 16'd1;
+     end
+ 
+ endmodule
+--- a/reorder_buffer.sv
++++ b/reorder_buffer.sv
+@@ -1,52 +1,52 @@
+-// In-order commit reorder buffer. Owns the committed RAT; on a mispredict it
+-// squashes only younger entries and rebuilds the speculative RAT + free list
+-// from the committed RAT and the surviving older entries.
++// In-order commit reorder buffer. The speculative mappings are the youngest
++// live ROB writers overlaid on the committed register map.
+ 
+ module reorder_buffer (
+     input  logic        clk,
+     input  logic        rst_n,
+     // Allocation (from rename).
+     input  logic        alloc_valid,
+-    input  logic [4:0]  alloc_dst_arch,
+-    input  logic [PR_W-1:0] alloc_dst_pr,
+-    input  logic [PR_W-1:0] alloc_old_prd,
++    input  logic        alloc_writes,
+     input  logic [31:0] alloc_pc,
+     input  logic [31:0] alloc_insn,
+     input  logic        alloc_is_store,
+     input  logic        alloc_is_ecall,
+-    input  logic [15:0] alloc_seq,
+     // Completion events.
+     input  logic        alu_done_valid,
+     input  logic [2:0]  alu_done_rob_id,
+-    input  logic [15:0] alu_done_seq,
+-    input  logic [31:0] alu_done_data,
+-    input  logic        lsu_load_done_valid,
+-    input  logic [2:0]  lsu_load_done_rob_id,
+-    input  logic [15:0] lsu_load_done_seq,
+-    input  logic [31:0] lsu_load_done_data,
+-    input  logic        lsu_store_done_valid,
+-    input  logic [2:0]  lsu_store_done_rob_id,
+-    input  logic [15:0] lsu_store_done_seq,
++    input  logic        lsu_done_valid,
++    input  logic [2:0]  lsu_done_rob_id,
+     // Redirect (branch/jump mispredict from exec unit).
+     input  logic        redirect_valid,
+     input  logic [15:0] redirect_seq,
+     input  logic [2:0]  redirect_rob_id,
+     // Backpressure / pointers.
+     output logic        rob_full,
++    output logic        rob_empty,
+     output logic [2:0]  rob_tail,
+     output logic [2:0]  rob_head,
+     output logic        store_at_head,
+     output logic        ecall_in_flight,
+-    // To rename: squash + rebuilt RAT/free list + commit-free.
++    // Current mappings and physical-register reclamation for rename.
++    input  logic [4:0]  rename_rs1,
++    input  logic [4:0]  rename_rs2,
++    output logic [PR_W-1:0] rename_rs1_pr,
++    output logic [PR_W-1:0] rename_rs2_pr,
+     output logic        squash_valid,
+     output logic [15:0] squash_seq,
+-    output logic [32*PR_W-1:0] rebuild_rat_packed,
+-    output logic [PR_COUNT-1:0] rebuild_free,
+-    output logic        commit_free_valid,
+-    output logic [PR_W-1:0] commit_old_prd,
++    output logic [PR_W-1:0] free_pr,
++    output logic [ROB_SIZE-1:0] squash_slots,
+     // Debug register read (committed RAT lookup).
+     input  logic [4:0]  dbg_reg_addr,
+     output logic [PR_W-1:0] dbg_read_pr,
++    // ECALL uses an idle operand read port once it reaches the head.
++    output logic        ecall_at_head,
++    output logic [PR_W-1:0] exit_pr,
++    input  logic [31:0] exit_data,
++    input  logic [PR_COUNT-1:0] pr_ready,
++    input  logic        wb_valid,
++    input  logic [PR_W-1:0] wb_pr,
++    input  logic        halt_ready,
+     // Retire / halt.
+     output logic        dbg_retire_valid,
+     output logic [31:0] dbg_retire_pc,
+@@ -61,204 +61,227 @@
+     logic [ROB_SIZE-1:0] e_done;
+     logic [ROB_SIZE-1:0] e_is_store;
+     logic [ROB_SIZE-1:0] e_is_ecall;
+-    logic [31:0] e_pc      [0:ROB_SIZE-1];
++    // Outstanding PCs retain complete addresses. Serialize admission at a
++    // region boundary until the previous in-flight region has drained.
++    logic [23:0] pc_region;
++    logic [7:0] pc_offset [0:ROB_SIZE-1];
++    wire base_available = !(|e_valid) || pc_region == alloc_pc[31:8];
++    always_ff @(posedge clk) begin
++        if (alloc_valid && !(|e_valid))
++            pc_region <= alloc_pc[31:8];
++    end
+     logic [31:0] e_insn    [0:ROB_SIZE-1];
+     logic [4:0]  e_dst_arch[0:ROB_SIZE-1];
+-    logic [PR_W-1:0] e_dst_pr [0:ROB_SIZE-1];
+-    logic [PR_W-1:0] e_old_prd[0:ROB_SIZE-1];
+-    logic [15:0] e_seq     [0:ROB_SIZE-1];
+-    // Writeback value captured at completion (lets the commit path latch x10's
+-    // value without a dedicated PRF read port).
+-    logic [31:0] e_value   [0:ROB_SIZE-1];
+-
++    logic [PR_W-1:0] slot_pr [0:ROB_SIZE-1];
+     logic [PR_W-1:0] committed_rat [0:31];
+-    // Incrementally-maintained "is this PR the committed mapping of some arch
+-    // register" bitmask; replaces a 32-way decode of committed_rat in the free
+-    // list (updated on commit only).
+-    logic [PR_COUNT-1:0] committed_used;
++    logic [ROB_SIZE-1:0] e_writes_reg;
+     logic [2:0]  head;
+     logic [2:0]  tail;
+-    logic [3:0]  count;
++
+ 
+     logic        halted_r;
+-    logic [31:0] exit_code_r;
+-    // Committed value of x10 (promoted at x10's commit from e_value).
+-    logic [31:0] exit_code_shadow;
+-
+-    assign rob_full = (count == ROB_SIZE[3:0]);
++
++    assign rob_full = e_valid[tail] || !base_available;
++    assign rob_empty = !e_valid[head];
+     assign rob_tail = tail;
+     assign rob_head = head;
+     assign halted = halted_r;
+-    assign exit_code = exit_code_r;
++    assign exit_code = halted_r ? exit_data : 32'b0;
+ 
+     // ---- commit decision ----
+     logic commit;
+-    assign commit = e_valid[head] && e_done[head];
++    logic completing_head;
++    logic head_value_ready;
++
++    assign ecall_at_head = e_valid[head] && e_is_ecall[head];
++    assign exit_pr = committed_rat[10];
++    assign completing_head = (alu_done_valid && alu_done_rob_id == head) ||
++                             (lsu_done_valid && lsu_done_rob_id == head);
++    // Publish a destination mapping only once the PRF has the result, or
++    // will receive it on the retirement edge.
++    assign head_value_ready = pr_ready[slot_pr[head]] ||
++                              (wb_valid && wb_pr == slot_pr[head]);
++    assign commit = e_valid[head] && (e_done[head] || completing_head) &&
++                    (!e_writes_reg[head] || head_value_ready) &&
++                    (!ecall_at_head || halt_ready);
+ 
+     assign store_at_head = e_valid[head] && e_is_store[head] && !e_done[head];
+     assign ecall_in_flight = |(e_valid & e_is_ecall);
+ 
+     // ---- debug reads ----
+-    assign dbg_read_pr  = committed_rat[dbg_reg_addr];
+-
+-    // ---- squash rebuild (combinational) ----
++    assign dbg_read_pr = map_data[3];
++
++    logic [2:0] branch_dist;
++    logic [2:0] new_tail;
+     logic [ROB_SIZE-1:0] younger_mask;
+-    always_comb begin
+-        for (int i = 0; i < ROB_SIZE; i = i + 1) begin
+-            younger_mask[i] = e_valid[i] &&
+-                ((e_seq[i] - redirect_seq) != 16'd0) &&
+-                ((e_seq[i] - redirect_seq) < 16'd128);
+-        end
+-    end
+-
+-    logic [3:0] branch_dist;
+-    logic [3:0] new_count;
+-    logic [2:0] new_tail;
+-
+-    always_comb begin
+-        branch_dist = 4'd0;
+-        if (redirect_rob_id >= head)
+-            branch_dist = {1'b0, redirect_rob_id} - {1'b0, head};
+-        else
+-            branch_dist = ({1'b0, redirect_rob_id} + 4'd8) - {1'b0, head};
+-        new_count = branch_dist + 4'd1;
+-        new_tail  = redirect_rob_id + 3'd1;
+-    end
+-
+-    // Age-ordered walk of the surviving window [head, redirect_rob_id].
+-    // walk_slot[k] is the k-th surviving slot (k=0 is the oldest, at head).
+-    // Applying surviving renames in this order means the youngest writer simply
+-    // overwrites older ones, avoiding the 8x8 youngest-slot crossbar.
+-    logic [2:0] walk_slot [0:ROB_SIZE-1];
+-    always_comb begin
+-        for (int k = 0; k < ROB_SIZE; k = k + 1)
+-            walk_slot[k] = head + k[2:0];
+-    end
+-
+-    logic [32*PR_W-1:0] rebuild_rat_comb;
+-    always_comb begin
+-        for (int r = 0; r < 32; r = r + 1)
+-            rebuild_rat_comb[r*PR_W +: PR_W] = committed_rat[r];
+-        for (int k = 0; k < ROB_SIZE; k = k + 1) begin
+-            if ({1'b0, k[2:0]} < new_count &&
+-                e_valid[walk_slot[k]] &&
+-                (e_dst_arch[walk_slot[k]] != 5'd0))
+-                rebuild_rat_comb[e_dst_arch[walk_slot[k]]*PR_W +: PR_W] =
+-                    e_dst_pr[walk_slot[k]];
+-        end
+-    end
+-
+-    logic [PR_COUNT-1:0] rebuild_free_comb;
+-    // A surviving entry's old_prd is always either a committed mapping
+-    // (already cleared via committed_used) or an older surviving entry's
+-    // dst_pr (cleared by that entry's own dst_pr below), so it never needs
+-    // its own clearing term.
+-    always_comb begin
+-        rebuild_free_comb = ~committed_used;
+-        rebuild_free_comb[0] = 1'b0;      // PR0 (x0) is never free.
+-        for (int k = 0; k < ROB_SIZE; k = k + 1) begin
+-            if ({1'b0, k[2:0]} < new_count && e_valid[walk_slot[k]])
+-                rebuild_free_comb[e_dst_pr[walk_slot[k]]] = 1'b0;
+-        end
+-    end
+-
+-    assign squash_valid        = redirect_valid;
+-    assign squash_seq          = redirect_seq;
+-    assign rebuild_rat_packed  = rebuild_rat_comb;
+-    assign rebuild_free        = rebuild_free_comb;
+-    assign commit_free_valid   = commit && (e_old_prd[head] != 6'd0);
+-    assign commit_old_prd      = e_old_prd[head];
+-
+-    // The commit is deferred when a redirect fires in the same cycle (the
+-    // redirect branch takes priority in the always_ff), so the retire strobe
+-    // must match: a head that is merely "done" during a redirect does not yet
+-    // retire.
+-    assign dbg_retire_valid = commit && !redirect_valid;
+-    assign dbg_retire_pc    = e_pc[head];
+-    assign dbg_retire_insn  = e_insn[head];
++    logic [ROB_SIZE-1:0] below_tail;
++
++    assign branch_dist = redirect_rob_id - head;
++    assign new_tail = redirect_rob_id + 3'd1;
++
++    for (genvar i = 0; i < ROB_SIZE; i = i + 1) begin : position
++        assign e_dst_arch[i] = e_insn[i][11:7];
++        wire [2:0] age = i[2:0] - head;
++        assign younger_mask[i] = redirect_valid && e_valid[i] && (age > branch_dist);
++        assign below_tail[i] = i[2:0] < tail;
++    end
++
++    // A wrapped window has its youngest entries below tail. Within either
++    // part of the window, higher slot indices are younger.
++    wire [4:0] lookup_arch [0:1];
++    wire [PR_W-1:0] lookup_pr [0:1];
++    assign lookup_arch[0] = rename_rs1;
++    assign lookup_arch[1] = rename_rs2;
++    assign rename_rs1_pr = lookup_pr[0];
++    assign rename_rs2_pr = lookup_pr[1];
++
++    for (genvar port_idx = 0; port_idx < 2; port_idx = port_idx + 1) begin : lookup
++        wire [ROB_SIZE-1:0] matches_reg;
++        wire [ROB_SIZE-1:0] preferred;
++        wire [ROB_SIZE-1:0] candidates;
++        wire [ROB_SIZE-1:0] youngest;
++        wire [PR_W-1:0] dst_term [0:ROB_SIZE-1];
++
++        for (genvar i = 0; i < ROB_SIZE; i = i + 1) begin : slot
++            assign matches_reg[i] = e_valid[i] && e_writes_reg[i] &&
++                                    (e_dst_arch[i] == lookup_arch[port_idx]);
++            if (i == ROB_SIZE-1)
++                assign youngest[i] = candidates[i];
++            else
++                assign youngest[i] = candidates[i] && !(|candidates[ROB_SIZE-1:i+1]);
++            assign dst_term[i] = slot_pr[i] & {PR_W{youngest[i]}};
++        end
++        assign preferred = matches_reg & below_tail;
++        assign candidates = (|preferred) ? preferred : matches_reg;
++
++        for (genvar bit_idx = 0; bit_idx < PR_W; bit_idx = bit_idx + 1) begin : select_bit
++            wire [ROB_SIZE-1:0] bits;
++            for (genvar i = 0; i < ROB_SIZE; i = i + 1) begin : slot
++                assign bits[i] = dst_term[i][bit_idx];
++            end
++            assign lookup_pr[port_idx][bit_idx] = (|bits) |
++                (!(|matches_reg) && map_data[port_idx][bit_idx]);
++        end
++    end
++
++    // Share per-address selects across each read word.
++    wire [4:0] map_address [0:3];
++    wire [PR_W-1:0] map_data [0:3];
++    assign map_address[0] = rename_rs1;
++    assign map_address[1] = rename_rs2;
++    assign map_address[2] = retiring_rd;
++    assign map_address[3] = dbg_reg_addr;
++    for (genvar p = 0; p < 4; p++) begin : map_port
++        wire [31:0] selected;
++        for (genvar r = 0; r < 32; r++) begin : select_word
++            assign selected[r] = map_address[p] == r[4:0];
++        end
++        for (genvar k = 0; k < PR_W; k++) begin : column
++            wire [31:0] values;
++            for (genvar r = 0; r < 32; r++) begin : bit_source
++                assign values[r] = committed_rat[r][k];
++            end
++            assign map_data[p][k] = |(values & selected);
++        end
++    end
++    // Each ROB slot owns one physical name in addition to the 32 names
++    // in the committed map. A writing instruction uses its slot's name.
++    // Retirement swaps that name with the destination's committed mapping.
++    // A squash leaves each affected slot owning exactly the name it issued.
++    assign free_pr = slot_pr[tail];
++    assign squash_slots = younger_mask;
++    wire [4:0] retiring_rd = dbg_retire_insn[11:7];
++    wire [PR_W-1:0] displaced_pr = map_data[2];
++    wire retiring_write = commit && e_writes_reg[head];
++    for (genvar i = 0; i < ROB_SIZE; i++) begin : exchange
++        always_ff @(posedge clk) begin
++            if (!rst_n)
++                slot_pr[i] <= 6'd32 + i;
++            else if (retiring_write && head == i[2:0])
++                slot_pr[i] <= displaced_pr;
++        end
++    end
++
++    wire [ROB_SIZE-1:0] head_select;
++    for (genvar i = 0; i < ROB_SIZE; i++) begin : payload_word
++        assign head_select[i] = head == i[2:0];
++        always_ff @(posedge clk) begin
++            if (alloc_valid && tail == i[2:0]) begin
++                pc_offset[i] <= alloc_pc[7:0];
++                e_insn[i] <= alloc_insn;
++                e_writes_reg[i] <= alloc_writes;
++                e_is_store[i] <= alloc_is_store;
++                e_is_ecall[i] <= alloc_is_ecall;
++            end
++        end
++    end
++    for (genvar r = 0; r < 32; r++) begin : map_word
++        always_ff @(posedge clk) begin
++            if (!rst_n)
++                committed_rat[r] <= r[PR_W-1:0];
++            else if (r != 0 && retiring_write && retiring_rd == r[4:0])
++                committed_rat[r] <= slot_pr[head];
++        end
++    end
++    for (genvar k = 0; k < 32; k++) begin : retire_bit
++        wire [ROB_SIZE-1:0] insns;
++        for (genvar i = 0; i < ROB_SIZE; i++) begin : word
++            assign insns[i] = e_insn[i][k];
++        end
++        if (k < 8) begin : in_region
++            wire [ROB_SIZE-1:0] pcs;
++            for (genvar i = 0; i < ROB_SIZE; i++)
++                assign pcs[i] = pc_offset[i][k];
++            assign dbg_retire_pc[k] = |(pcs & head_select);
++        end else begin : in_base
++            assign dbg_retire_pc[k] = pc_region[k-8];
++        end
++        assign dbg_retire_insn[k] = |(insns & head_select);
++    end
++    assign squash_valid = redirect_valid;
++    assign squash_seq = redirect_seq;
++
++    assign dbg_retire_valid = commit;
+ 
+     always_ff @(posedge clk) begin
+         if (!rst_n) begin
+-            for (int r = 0; r < 32; r = r + 1)
+-                committed_rat[r] <= r[PR_W-1:0];
+-            for (int r = 0; r < 32; r = r + 1)
+-                committed_used[r] <= 1'b1;
+-            for (int r = 32; r < PR_COUNT; r = r + 1)
+-                committed_used[r] <= 1'b0;
+             e_valid    <= 8'd0;
+             e_done     <= 8'd0;
+-            e_is_store <= 8'd0;
+-            e_is_ecall <= 8'd0;
+             head <= 3'd0;
+             tail <= 3'd0;
+-            count <= 4'd0;
+             halted_r <= 1'b0;
+-            exit_code_r <= 32'b0;
+-            exit_code_shadow <= 32'b0;
+         end else begin
+-            // 1) completion (also during redirect: the branch itself completes)
+-            if (alu_done_valid && e_valid[alu_done_rob_id] &&
+-                (e_seq[alu_done_rob_id] == alu_done_seq)) begin
++            // Execution and the LSQ cancel younger work before it can
++            // report completion for a reclaimed ROB slot.
++            if (alu_done_valid && e_valid[alu_done_rob_id])
+                 e_done[alu_done_rob_id] <= 1'b1;
+-                if (e_dst_arch[alu_done_rob_id] != 5'd0)
+-                    e_value[alu_done_rob_id] <= alu_done_data;
+-            end
+-            if (lsu_load_done_valid && e_valid[lsu_load_done_rob_id] &&
+-                (e_seq[lsu_load_done_rob_id] == lsu_load_done_seq)) begin
+-                e_done[lsu_load_done_rob_id] <= 1'b1;
+-                if (e_dst_arch[lsu_load_done_rob_id] != 5'd0)
+-                    e_value[lsu_load_done_rob_id] <= lsu_load_done_data;
+-            end
+-            if (lsu_store_done_valid && e_valid[lsu_store_done_rob_id] &&
+-                (e_seq[lsu_store_done_rob_id] == lsu_store_done_seq))
+-                e_done[lsu_store_done_rob_id] <= 1'b1;
++            if (lsu_done_valid && e_valid[lsu_done_rob_id])
++                e_done[lsu_done_rob_id] <= 1'b1;
+ 
+             if (redirect_valid) begin
+-                // squash younger entries + reclaim tail
+                 for (int i = 0; i < ROB_SIZE; i = i + 1) begin
+                     if (younger_mask[i])
+                         e_valid[i] <= 1'b0;
+                 end
+                 tail  <= new_tail;
+-                count <= new_count;
+             end else begin
+-                // 2) allocation
+                 if (alloc_valid && !rob_full) begin
+-                    e_valid[tail]     <= 1'b1;
+-                    e_done[tail]      <= alloc_is_ecall;  // ECALL has no execution
+-                    e_pc[tail]        <= alloc_pc;
+-                    e_insn[tail]      <= alloc_insn;
+-                    e_dst_arch[tail]  <= alloc_dst_arch;
+-                    e_dst_pr[tail]    <= alloc_dst_pr;
+-                    e_old_prd[tail]   <= alloc_old_prd;
+-                    e_is_store[tail]  <= alloc_is_store;
+-                    e_is_ecall[tail]  <= alloc_is_ecall;
+-                    e_seq[tail]       <= alloc_seq;
+-                    tail  <= tail + 3'd1;
++                    e_valid[tail]      <= 1'b1;
++                    e_done[tail]       <= alloc_is_ecall;
++                    tail <= tail + 3'd1;
+                 end
+-                // 3) commit (retire head)
+-                if (commit) begin
+-                    if (e_dst_arch[head] != 5'd0) begin
+-                        committed_rat[e_dst_arch[head]] <= e_dst_pr[head];
+-                        committed_used[e_dst_pr[head]]  <= 1'b1;
+-                        committed_used[e_old_prd[head]] <= 1'b0;
+-                        if (e_dst_arch[head] == 5'd10)
+-                            exit_code_shadow <= e_value[head];
+-                    end
+-                    e_valid[head] <= 1'b0;
+-                    head  <= head + 3'd1;
+-                    if (e_is_ecall[head]) begin
+-                        exit_code_r <= exit_code_shadow;
+-                        halted_r    <= 1'b1;
+-                    end
++            end
++
++            // A redirect only invalidates younger entries, so a completed
++            // head can still retire while the younger window is trimmed.
++            if (commit) begin
++                e_valid[head] <= 1'b0;
++                head <= head + 3'd1;
++                if (ecall_at_head) begin
++                    halted_r <= 1'b1;
+                 end
+-                // combined count update (alloc and commit may coincide)
+-                count <= count +
+-                         ((alloc_valid && !rob_full) ? 4'd1 : 4'd0) -
+-                         (commit ? 4'd1 : 4'd0);
+-            end
+-        end
+-    end
+-
++            end
++        end
++    end
+ 
+ endmodule
+--- a/rv32i5.sv
++++ b/rv32i5.sv
+@@ -60,38 +60,65 @@
+     // Rename
+     logic        rename_dispatch_valid;
+     dispatch_t   disp;
+-    logic [4:0]  alloc_dst_arch;
+     logic [PR_W-1:0] alloc_dst_pr;
+-    logic [PR_W-1:0] alloc_old_prd;
+     logic [31:0] alloc_pc;
+     logic [31:0] alloc_insn;
+     logic        alloc_is_store;
+     logic        alloc_is_ecall;
+-    logic        alloc_reg_write;
+-    logic [15:0] alloc_seq;
+     logic        alloc_clear_valid;
+     logic [PR_W-1:0] alloc_clear_pr;
+ 
+     // Issue queue
+     logic        iq_dispatch_valid;
++    dispatch_t   iq_disp;
++    logic        replay_valid;
++    logic [31:0] replay_pc;
++    logic [31:0] replay_insn;
++    logic [31:0] replay_pred_next_pc;
++    logic [PR_W-1:0] replay_src1;
++    logic [PR_W-1:0] replay_src2;
++    logic [PR_W-1:0] replay_dst;
++    logic [2:0]  replay_id;
++    logic [15:0] replay_seq;
++    logic [15:0] replay_cut_seq;
++    logic        replay_candidate;
++    logic        issue_alu_accept;
++    logic        issue_mem_accept;
+     logic [PR_W-1:0] iq_read1_pr;
+     logic [PR_W-1:0] iq_read2_pr;
+     logic        issue_alu_valid;
+     decode_t     issue_alu_dec;
+-    logic [31:0] issue_alu_op_a;
+-    logic [31:0] issue_alu_op_b;
+     logic [PR_W-1:0] issue_alu_dst_pr;
+     logic [2:0]  issue_alu_rob_id;
+     logic [15:0] issue_alu_seq;
+     logic        issue_mem_valid;
+     logic        issue_mem_is_store;
+     logic [31:0] issue_mem_addr;
+-    logic [31:0] issue_mem_store_data;
+     logic [2:0]  issue_mem_funct3;
+     logic [PR_W-1:0] issue_mem_dst_pr;
+     logic [2:0]  issue_mem_rob_id;
+     logic [15:0] issue_mem_seq;
+     logic        iq_full;
++
++    // Register the selected instruction and operand tags before reading
++    // the PRF. This separates IQ age selection from execution.
++    logic        issue_stage_valid;
++    logic        issue_stage_mem;
++    decode_t     issue_stage_dec;
++    decode_t     exec_dec;
++    logic [PR_W-1:0] issue_stage_src1;
++    logic [PR_W-1:0] issue_stage_src2;
++    logic [PR_W-1:0] issue_stage_dst;
++    logic [2:0]  issue_stage_id;
++    logic [15:0] issue_stage_seq;
++    logic        issue_stage_store;
++    logic [11:0] issue_stage_offset;
++    logic [2:0]  issue_stage_funct3;
++    logic        issue_stage_younger;
++    logic        issue_stage_hold;
++    logic [31:0] exec_op_a;
++    logic [31:0] exec_op_b;
++    logic [31:0] mem_addr;
+ 
+     // Execution unit
+     logic        alu_wb_valid;
+@@ -99,8 +126,6 @@
+     logic [31:0] alu_wb_data;
+     logic        alu_done_valid;
+     logic [2:0]  alu_done_rob_id;
+-    logic [15:0] alu_done_seq;
+-    logic [31:0] alu_done_data;
+     logic        redirect_valid;
+     logic [31:0] redirect_target;
+     logic [15:0] redirect_seq;
+@@ -128,7 +153,6 @@
+     logic        store_done_valid;
+     logic [2:0]  lsu_done_rob_id;
+     logic [15:0] lsu_done_seq;
+-    logic [31:0] lsu_load_done_data;
+     logic        lsu_wb_valid;
+     logic [PR_W-1:0] lsu_wb_pr;
+     logic [31:0] lsu_wb_data;
+@@ -137,16 +161,20 @@
+ 
+     // Reorder buffer
+     logic        rob_full;
++    logic        rob_empty;
+     logic [2:0]  rob_tail;
+     logic [2:0]  rob_head;
+     logic        store_at_head;
+     logic        ecall_in_flight;
+     logic        rob_squash_valid;
+     logic [15:0] rob_squash_seq;
+-    logic [32*PR_W-1:0] rebuild_rat_packed;
+-    logic [PR_COUNT-1:0] rebuild_free;
+-    logic        commit_free_valid;
+-    logic [PR_W-1:0] commit_old_prd;
++    logic [PR_W-1:0] rename_rs1_pr;
++    logic [PR_W-1:0] rename_rs2_pr;
++    logic        ecall_at_head;
++    logic [PR_W-1:0] exit_pr;
++    logic [PR_W-1:0] free_pr;
++    logic [ROB_SIZE-1:0] squash_slots;
++    logic        halt_ready;
+     logic [PR_W-1:0] dbg_read_pr;
+ 
+     // I-Cache external bus
+@@ -166,21 +194,72 @@
+     logic        dc_mem_resp_valid;
+     logic [31:0] dc_mem_resp_data;
+ 
+-    // Flush epoch (discard stale I-Cache refills on redirect).
+-    logic        flush;
+-    logic [1:0]  flush_epoch;
+-
+-    assign flush = redirect_valid;
++    // Send the redirect target to the I-cache in the redirect cycle if it
++    // can accept it. The fetch stage captures the target at that same edge.
++    logic        ic_cpu_req_valid;
++    logic [31:0] ic_cpu_req_addr;
++    logic        ic_epoch;
++    logic        ic_canceled;
++    logic        ic_request_epoch;
++
++    // Fetch has already advanced to the predicted PC when the buffered
++    // instruction dispatches. The cache can accept it as the buffer empties.
++    assign ic_cpu_req_valid = redirect_valid || (!fetch_valid && !halted && !ecall_in_flight) ||
++                              (rename_dispatch_valid && !dec.is_ecall);
++    assign ic_cpu_req_addr = redirect_valid ? redirect_target : fc_cpu_req_addr;
++
++    // Change epoch once for an outstanding wrong-path refill, including on
++    // its final beat. Further redirects cannot make that refill live again.
++    assign ic_request_epoch = ic_epoch ^ (redirect_valid && !ic_canceled);
+     always_ff @(posedge clk) begin
+-        if (!rst_n)
+-            flush_epoch <= 2'd0;
+-        else if (redirect_valid)
+-            flush_epoch <= flush_epoch + 2'd1;
+-    end
+-
+-    // ---------------------------------------------------------------
++        if (!rst_n) begin
++            ic_epoch <= 1'b0;
++            ic_canceled <= 1'b0;
++        end else begin
++            ic_epoch <= ic_request_epoch;
++            if (ic_cpu_req_valid && fc_cpu_req_ready)
++                ic_canceled <= 1'b0;
++            else if (redirect_valid)
++                ic_canceled <= 1'b1;
++        end
++    end
++
++    // ---------------------------------------------------------------
++    // Early restart. A handshaken refill word may satisfy the fetch PC
++    // before installation of the full line. Later words in that burst may
++    // also serve a subsequent PC. The cache still installs all four words.
++    wire cache_word_valid;
++    wire [31:0] cache_word;
++    wire refill_word_valid = !fetch_valid && !redirect_valid && !ecall_in_flight &&
++                             ic_mem_req_valid && ic_mem_req_ready &&
++                             fc_cpu_req_addr[31:2] == ic_mem_req_addr[31:2];
++    logic refill_forwarded;
++    always_ff @(posedge clk) begin
++        if (!rst_n || (ic_cpu_req_valid && fc_cpu_req_ready))
++            refill_forwarded <= 1'b0;
++        else if (refill_word_valid)
++            refill_forwarded <= 1'b1;
++    end
++    assign fc_cpu_resp_valid = refill_word_valid || (cache_word_valid && !refill_forwarded);
++    assign fc_cpu_resp_data = refill_word_valid ? ic_mem_resp_data : cache_word;
+     // Fetch stage
+     // ---------------------------------------------------------------
++    // The direction counter for a direct branch predicts disagreement
++    // with backward-taken/forward-not-taken. The BTB supplies indirect
++    // jump targets; JAL and conditional branches encode their displacement.
++    wire [31:0] insn_in = fc_cpu_resp_data;
++    wire pred_cond = insn_in[6:0] == 7'b1100011;
++    wire pred_jal = insn_in[6:0] == 7'b1101111;
++    wire pred_indirect = insn_in[6:0] == 7'b1100111;
++    wire [31:0] displacement = pred_jal ?
++        {{12{insn_in[31]}}, insn_in[19:12], insn_in[20], insn_in[30:21], 1'b0} :
++        {{20{insn_in[31]}}, insn_in[7], insn_in[30:25], insn_in[11:8], 1'b0};
++    wire take_direct = pred_jal || (pred_cond && (insn_in[31] ^ pred_taken));
++    wire predicted_taken = take_direct || (pred_indirect && pred_taken);
++    wire [31:0] predicted_target = pred_indirect ? pred_target : fc_cpu_req_addr + displacement;
++    logic update_backward;
++    always_ff @(posedge clk)
++        update_backward <= exec_dec.is_branch && exec_dec.imm[31];
+     fetch_stage u_fetch_stage (
+         .clk              (clk),
+         .rst_n            (rst_n),
+@@ -189,8 +268,8 @@
+         .redirect_valid   (redirect_valid),
+         .redirect_target  (redirect_target),
+         .rename_accept    (rename_dispatch_valid),
+-        .pred_taken       (pred_taken),
+-        .pred_target      (pred_target),
++        .pred_taken       (predicted_taken),
++        .pred_target      (predicted_target),
+         .cpu_req_valid    (fc_cpu_req_valid),
+         .cpu_req_addr     (fc_cpu_req_addr),
+         .cpu_req_ready    (fc_cpu_req_ready),
+@@ -207,11 +286,11 @@
+     // Decode stage
+     // ---------------------------------------------------------------
+     decode_stage u_decode_stage (
+-        .fetch_valid       (fetch_valid),
+-        .fetch_pc          (fetch_pc),
+-        .fetch_pc4         (fetch_pc4),
+-        .fetch_pred_next_pc(fetch_pred_next_pc),
+-        .fetch_insn        (fetch_insn),
++        .fetch_valid       (fetch_valid || replay_valid),
++        .fetch_pc          (replay_valid ? replay_pc : fetch_pc),
++        .fetch_pc4         (replay_valid ? replay_pc + 32'd4 : fetch_pc4),
++        .fetch_pred_next_pc(replay_valid ? replay_pred_next_pc : fetch_pred_next_pc),
++        .fetch_insn        (replay_valid ? replay_insn : fetch_insn),
+         .decode_valid      (decode_valid),
+         .dec               (dec)
+     );
+@@ -220,76 +299,160 @@
+     // Rename unit
+     // ---------------------------------------------------------------
+     rename_unit u_rename_unit (
++        .alloc_pr          (free_pr),
+         .clk               (clk),
+         .rst_n             (rst_n),
+-        .dispatch_valid_in (decode_valid),
++        .dispatch_valid_in (decode_valid && !replay_valid),
+         .dec_in            (dec),
+         .iq_full           (iq_full),
+         .rob_full          (rob_full),
++        .rob_empty         (rob_empty),
+         .ecall_in_flight   (ecall_in_flight),
+         .rob_tail          (rob_tail),
+         .pr_ready          (pr_ready),
++        .rs1_pr            (rename_rs1_pr),
++        .rs2_pr            (rename_rs2_pr),
+         .squash_valid      (rob_squash_valid),
+-        .rebuild_rat_packed(rebuild_rat_packed),
+-        .rebuild_free      (rebuild_free),
+-        .commit_free_valid (commit_free_valid),
+-        .commit_old_prd    (commit_old_prd),
++        .squash_seq        (rob_squash_seq),
+         .dispatch_valid    (rename_dispatch_valid),
+         .disp              (disp),
+-        .alloc_dst_arch    (alloc_dst_arch),
+         .alloc_dst_pr      (alloc_dst_pr),
+-        .alloc_old_prd     (alloc_old_prd),
+         .alloc_pc          (alloc_pc),
+         .alloc_insn        (alloc_insn),
+         .alloc_is_store    (alloc_is_store),
+         .alloc_is_ecall    (alloc_is_ecall),
+-        .alloc_reg_write   (alloc_reg_write),
+-        .alloc_seq         (alloc_seq),
+         .alloc_clear_valid (alloc_clear_valid),
+         .alloc_clear_pr    (alloc_clear_pr)
+     );
+ 
+-    // ECALL never enters the issue queue (it has no execution). The rename
+-    // dispatch signal is combinational and stays asserted for the stale decode
+-    // during a redirect cycle; the ROB already suppresses allocation on that
+-    // cycle, and the IQ must do the same, otherwise a wrong-path instruction
+-    // enters the queue after the squash.
+-    assign iq_dispatch_valid = rename_dispatch_valid && !disp.dec.is_ecall &&
+-                               !redirect_valid;
++    // Hold an older ALU instruction in the operand stage across a redirect.
++    // If the IQ selects another older ALU instruction on that edge, reinsert
++    // it into the vacated IQ slot with its original operands and ROB identity.
++    assign replay_valid = replay_candidate && (replay_seq < replay_cut_seq);
++
++    always_ff @(posedge clk) begin
++        if (!rst_n) begin
++            replay_candidate <= 1'b0;
++        end else begin
++            replay_candidate <= redirect_valid && issue_alu_valid;
++            if (redirect_valid) begin
++                replay_pc <= issue_alu_dec.pc;
++                replay_pred_next_pc <= issue_alu_dec.pred_next_pc;
++                replay_insn <= issue_alu_dec.insn;
++                replay_src1 <= iq_read1_pr;
++                replay_src2 <= iq_read2_pr;
++                replay_dst <= issue_alu_dst_pr;
++                replay_id <= issue_alu_rob_id;
++                replay_seq <= issue_alu_seq;
++                replay_cut_seq <= redirect_seq;
++            end
++        end
++    end
++
++    // ECALL retires directly from the ROB.
++    assign iq_dispatch_valid = replay_valid || (rename_dispatch_valid && !disp.dec.is_ecall);
++    always @* begin
++        iq_disp = disp;
++        if (replay_valid) begin
++            iq_disp.src1_pr = replay_src1;
++            iq_disp.src2_pr = replay_src2;
++            iq_disp.dst_pr = replay_dst;
++            iq_disp.src1_ready = 1'b1;
++            iq_disp.src2_ready = 1'b1;
++            iq_disp.rob_id = replay_id;
++            iq_disp.seq = replay_seq;
++        end
++    end
++    assign issue_stage_younger = redirect_valid && (issue_stage_seq > redirect_seq);
++    assign issue_stage_hold = redirect_valid && issue_stage_valid &&
++                              !issue_stage_mem && !issue_stage_younger;
++    assign issue_alu_accept = issue_stage_valid && !issue_stage_mem && !redirect_valid;
++    assign issue_mem_accept = issue_stage_valid && issue_stage_mem && !issue_stage_younger;
++    assign dbg_ooo_issue = issue_alu_accept || issue_mem_accept;
++
++    always_ff @(posedge clk) begin
++        if (!rst_n) begin
++            issue_stage_valid <= 1'b0;
++        end else if (!issue_stage_hold) begin
++            issue_stage_valid <= !redirect_valid && (issue_alu_valid || issue_mem_valid);
++            if (!redirect_valid && (issue_alu_valid || issue_mem_valid)) begin
++                issue_stage_mem <= issue_mem_valid;
++                issue_stage_src1 <= iq_read1_pr;
++                issue_stage_src2 <= iq_read2_pr;
++                issue_stage_dst <= issue_mem_valid ? issue_mem_dst_pr : issue_alu_dst_pr;
++                issue_stage_id <= issue_mem_valid ? issue_mem_rob_id : issue_alu_rob_id;
++                issue_stage_seq <= issue_mem_valid ? issue_mem_seq : issue_alu_seq;
++            end
++            issue_stage_dec <= issue_alu_dec;
++            if (issue_mem_valid) begin
++                issue_stage_store <= issue_mem_is_store;
++                issue_stage_offset <= issue_mem_addr[11:0];
++                issue_stage_funct3 <= issue_mem_funct3;
++            end
++        end
++    end
++
++    always @* begin
++        exec_dec = '0;
++        exec_dec.pc = issue_stage_dec.pc;
++        exec_dec.pc4 = issue_stage_dec.pc + 32'd4;
++        exec_dec.pred_next_pc = issue_stage_dec.pred_next_pc;
++        exec_dec.imm = issue_stage_dec.imm;
++        exec_dec.alu_op = issue_stage_dec.alu_op;
++        exec_dec.funct3 = issue_stage_dec.funct3;
++        exec_dec.is_branch = issue_stage_dec.is_branch;
++        exec_dec.is_jal = issue_stage_dec.is_jal;
++        exec_dec.is_jalr = issue_stage_dec.is_jalr;
++        exec_dec.reg_write = issue_stage_dec.reg_write;
++    end
++
++    assign exec_op_a = issue_stage_dec.op_a_pc ? issue_stage_dec.pc :
++                       issue_stage_dec.uses_rs1 ? prf_read1_data : 32'b0;
++    assign exec_op_b = issue_stage_dec.op_b_imm ? issue_stage_dec.imm :
++                       issue_stage_dec.uses_rs2 ? prf_read2_data : 32'b0;
++    assign mem_addr = prf_read1_data + {{20{issue_stage_offset[11]}}, issue_stage_offset};
+ 
+     // ---------------------------------------------------------------
+     // Issue queue
+     // ---------------------------------------------------------------
++    // An accepted integer operation always owns the next-cycle write port.
++    // Wake its dependents early when no completed result needs the broadcast.
++    // The selected dependent reads the PRF after that next write edge.
++    wire early_wake = issue_alu_accept && (issue_stage_dst != 0);
++    wire iq_wake_valid = wb_valid || early_wake;
++    wire [PR_W-1:0] iq_wake_pr = wb_valid ? wb_pr : issue_stage_dst;
++
+     issue_queue u_issue_queue (
+         .clk                (clk),
+         .rst_n              (rst_n),
+         .dispatch_valid     (iq_dispatch_valid),
+-        .disp               (disp),
+-        .wb_valid           (wb_valid),
+-        .wb_pr              (wb_pr),
+-        .read1_data         (prf_read1_data),
+-        .read2_data         (prf_read2_data),
++        .disp               (iq_disp),
++        .wb_valid           (iq_wake_valid),
++        .wb_pr              (iq_wake_pr),
++        .read1_data         (32'b0), // The selected memory address is the offset here.
++        .read2_data         (32'b0),
+         .read1_pr           (iq_read1_pr),
+         .read2_pr           (iq_read2_pr),
+-        .lsq_full           (lsq_full),
++        // Reserve the available LSQ slot for a staged memory instruction.
++        .lsq_full           (lsq_full || (issue_stage_valid && issue_stage_mem) || redirect_valid),
+         .squash_valid       (rob_squash_valid),
+         .squash_seq         (rob_squash_seq),
+         .issue_alu_valid    (issue_alu_valid),
+         .issue_alu_dec      (issue_alu_dec),
+-        .issue_alu_op_a     (issue_alu_op_a),
+-        .issue_alu_op_b     (issue_alu_op_b),
++        .issue_alu_op_a     (),
++        .issue_alu_op_b     (),
+         .issue_alu_dst_pr   (issue_alu_dst_pr),
+         .issue_alu_rob_id   (issue_alu_rob_id),
+         .issue_alu_seq      (issue_alu_seq),
+         .issue_mem_valid    (issue_mem_valid),
+         .issue_mem_is_store (issue_mem_is_store),
+         .issue_mem_addr     (issue_mem_addr),
+-        .issue_mem_store_data(issue_mem_store_data),
++        .issue_mem_store_data(),
+         .issue_mem_funct3   (issue_mem_funct3),
+         .issue_mem_dst_pr   (issue_mem_dst_pr),
+         .issue_mem_rob_id   (issue_mem_rob_id),
+         .issue_mem_seq      (issue_mem_seq),
+-        .dbg_ooo_issue      (dbg_ooo_issue),
++        .dbg_ooo_issue      (),
+         .iq_full            (iq_full)
+     );
+ 
+@@ -299,20 +462,20 @@
+     exec_unit u_exec_unit (
+         .clk              (clk),
+         .rst_n            (rst_n),
+-        .issue_valid      (issue_alu_valid),
+-        .dec              (issue_alu_dec),
+-        .op_a             (issue_alu_op_a),
+-        .op_b             (issue_alu_op_b),
+-        .dst_pr           (issue_alu_dst_pr),
+-        .rob_id           (issue_alu_rob_id),
+-        .seq              (issue_alu_seq),
++        .issue_valid      (issue_alu_accept),
++        .dec              (exec_dec),
++        .op_a             (exec_op_a),
++        .op_b             (exec_op_b),
++        .dst_pr           (issue_stage_dst),
++        .rob_id           (issue_stage_id),
++        .seq              (issue_stage_seq),
+         .wb_valid         (alu_wb_valid),
+         .wb_pr            (alu_wb_pr),
+         .wb_data          (alu_wb_data),
+         .done_valid       (alu_done_valid),
+         .done_rob_id      (alu_done_rob_id),
+-        .done_seq         (alu_done_seq),
+-        .done_data        (alu_done_data),
++        .done_seq         (),
++        .done_data        (),
+         .redirect_valid   (redirect_valid),
+         .redirect_target  (redirect_target),
+         .redirect_seq     (redirect_seq),
+@@ -335,8 +498,8 @@
+         .wb_data           (wb_data),
+         .alloc_clear_valid (alloc_clear_valid),
+         .alloc_clear_pr    (alloc_clear_pr),
+-        .read1_pr          (iq_read1_pr),
+-        .read2_pr          (iq_read2_pr),
++        .read1_pr          ((ecall_at_head || halted) ? exit_pr : issue_stage_src1),
++        .read2_pr          (issue_stage_src2),
+         .read1_data        (prf_read1_data),
+         .read2_data        (prf_read2_data),
+         .read3_pr          (dbg_read_pr),
+@@ -350,14 +513,14 @@
+     load_store_unit u_load_store_unit (
+         .clk                (clk),
+         .rst_n              (rst_n),
+-        .issue_valid        (issue_mem_valid),
+-        .issue_is_store     (issue_mem_is_store),
+-        .issue_addr         (issue_mem_addr),
+-        .issue_store_data   (issue_mem_store_data),
+-        .issue_funct3       (issue_mem_funct3),
+-        .issue_dst_pr       (issue_mem_dst_pr),
+-        .issue_rob_id       (issue_mem_rob_id),
+-        .issue_seq          (issue_mem_seq),
++        .issue_valid        (issue_mem_accept),
++        .issue_is_store     (issue_stage_store),
++        .issue_addr         (mem_addr),
++        .issue_store_data   (prf_read2_data),
++        .issue_funct3       (issue_stage_funct3),
++        .issue_dst_pr       (issue_stage_dst),
++        .issue_rob_id       (issue_stage_id),
++        .issue_seq          (issue_stage_seq),
+         .cpu_req_valid      (lsu_cpu_req_valid),
+         .cpu_req_we         (lsu_cpu_req_we),
+         .cpu_req_addr       (lsu_cpu_req_addr),
+@@ -370,7 +533,7 @@
+         .store_done_valid   (store_done_valid),
+         .done_rob_id        (lsu_done_rob_id),
+         .done_seq           (lsu_done_seq),
+-        .load_done_data     (lsu_load_done_data),
++        .load_done_data     (),
+         .lsu_wb_valid       (lsu_wb_valid),
+         .lsu_wb_pr          (lsu_wb_pr),
+         .lsu_wb_data        (lsu_wb_data),
+@@ -383,12 +546,8 @@
+     );
+ 
+     // ---------------------------------------------------------------
+-    // Writeback arbitration: merge the ALU and LSU write ports into a
+-    // single PRF write port. The ALU has priority; a colliding LSU
+-    // writeback is buffered in a 2-deep FIFO and replayed on the next
+-    // ALU-free cycle. The LSU has only two entries and the D-Cache is
+-    // blocking, so two buffered writebacks are always enough.
+-    // ---------------------------------------------------------------
++    // Merge the ALU and LSU writebacks. Memory issue creates a corresponding
++    // ALU bubble, so the two LSQ entries bound the number of buffered loads.
+     logic        wb_valid;
+     logic [PR_W-1:0] wb_pr;
+     logic [31:0] wb_data;
+@@ -398,55 +557,47 @@
+     logic        fifo1_valid;
+     logic [PR_W-1:0] fifo1_pr;
+     logic [31:0] fifo1_data;
+-
+-    logic        wb_push;
+-    logic        wb_pop;
+-    // An LSU writeback goes straight to the port when nothing else needs it;
+-    // otherwise it is buffered (blocked by the ALU or by an older buffered
+-    // writeback still waiting for an ALU-free cycle).
+-    assign wb_push = lsu_wb_valid && (alu_wb_valid || fifo0_valid);
+-    assign wb_pop  = !alu_wb_valid && fifo0_valid;
+-
+-    assign wb_valid = alu_wb_valid | fifo0_valid | lsu_wb_valid;
+-    assign wb_pr    = alu_wb_valid ? alu_wb_pr :
+-                      (fifo0_valid ? fifo0_pr : lsu_wb_pr);
+-    assign wb_data  = alu_wb_valid ? alu_wb_data :
+-                      (fifo0_valid ? fifo0_data : lsu_wb_data);
+-
++    logic        fifo0_live;
++    logic        fifo1_live;
++    logic [2:0] fifo0_id, fifo1_id;
++    logic oldest_is_one;
++
++    assign fifo0_live = fifo0_valid && !squash_slots[fifo0_id];
++    assign fifo1_live = fifo1_valid && !squash_slots[fifo1_id];
++    wire held_valid = fifo0_live || fifo1_live;
++    wire select_one = fifo1_live && (!fifo0_live || oldest_is_one);
++    wire [PR_W-1:0] held_pr = select_one ? fifo1_pr : fifo0_pr;
++    wire [31:0] held_data = select_one ? fifo1_data : fifo0_data;
++    assign wb_valid = alu_wb_valid || held_valid || lsu_wb_valid;
++    assign wb_pr = alu_wb_valid ? alu_wb_pr : held_valid ? held_pr : lsu_wb_pr;
++    assign wb_data = alu_wb_valid ? alu_wb_data : held_valid ? held_data : lsu_wb_data;
++
++    // Track queue order with a single bit. A pending load stays in its
++    // original slot; both storage words take new data only from the LSU.
++    wire keep0 = fifo0_live && (alu_wb_valid || select_one);
++    wire keep1 = fifo1_live && (alu_wb_valid || !select_one);
++    wire push = lsu_wb_valid && (alu_wb_valid || held_valid);
++    wire push0 = push && !keep0;
++    wire push1 = push && keep0;
+     always_ff @(posedge clk) begin
+         if (!rst_n) begin
+             fifo0_valid <= 1'b0;
+             fifo1_valid <= 1'b0;
+-            fifo0_pr    <= 6'd0;
+-            fifo0_data  <= 32'b0;
+-            fifo1_pr    <= 6'd0;
+-            fifo1_data  <= 32'b0;
++            oldest_is_one <= 1'b0;
+         end else begin
+-            if (wb_push && wb_pop) begin
+-                // Head pops out, tail shifts in.
+-                fifo0_valid <= fifo1_valid;
+-                fifo0_pr    <= fifo1_pr;
+-                fifo0_data  <= fifo1_data;
+-                fifo1_valid <= 1'b1;
+-                fifo1_pr    <= lsu_wb_pr;
+-                fifo1_data  <= lsu_wb_data;
+-            end else if (wb_push && !wb_pop) begin
+-                // Push into the first empty slot.
+-                if (!fifo0_valid) begin
+-                    fifo0_valid <= 1'b1;
+-                    fifo0_pr    <= lsu_wb_pr;
+-                    fifo0_data  <= lsu_wb_data;
+-                end else begin
+-                    fifo1_valid <= 1'b1;
+-                    fifo1_pr    <= lsu_wb_pr;
+-                    fifo1_data  <= lsu_wb_data;
+-                end
+-            end else if (!wb_push && wb_pop) begin
+-                // Pop head, shift tail forward.
+-                fifo0_valid <= fifo1_valid;
+-                fifo0_pr    <= fifo1_pr;
+-                fifo0_data  <= fifo1_data;
+-                fifo1_valid <= 1'b0;
++            fifo0_valid <= keep0 || push0;
++            fifo1_valid <= keep1 || push1;
++            if (push0) begin
++                fifo0_pr <= lsu_wb_pr;
++                fifo0_data <= lsu_wb_data;
++                fifo0_id <= lsu_done_rob_id;
++                oldest_is_one <= keep1;
++            end
++            if (push1) begin
++                fifo1_pr <= lsu_wb_pr;
++                fifo1_data <= lsu_wb_data;
++                fifo1_id <= lsu_done_rob_id;
++                oldest_is_one <= 1'b0;
+             end
+         end
+     end
+@@ -455,44 +606,44 @@
+     // Reorder buffer
+     // ---------------------------------------------------------------
+     reorder_buffer u_reorder_buffer (
++        .free_pr              (free_pr),
++        .squash_slots         (squash_slots),
+         .clk                  (clk),
+         .rst_n                (rst_n),
+         .alloc_valid          (rename_dispatch_valid),
+-        .alloc_dst_arch       (alloc_dst_arch),
+-        .alloc_dst_pr         (alloc_dst_pr),
+-        .alloc_old_prd        (alloc_old_prd),
++        .alloc_writes         (alloc_clear_valid),
+         .alloc_pc             (alloc_pc),
+         .alloc_insn           (alloc_insn),
+         .alloc_is_store       (alloc_is_store),
+         .alloc_is_ecall       (alloc_is_ecall),
+-        .alloc_seq            (alloc_seq),
+         .alu_done_valid       (alu_done_valid),
+         .alu_done_rob_id      (alu_done_rob_id),
+-        .alu_done_seq         (alu_done_seq),
+-        .alu_done_data        (alu_done_data),
+-        .lsu_load_done_valid  (load_done_valid),
+-        .lsu_load_done_rob_id (lsu_done_rob_id),
+-        .lsu_load_done_seq    (lsu_done_seq),
+-        .lsu_load_done_data   (lsu_load_done_data),
+-        .lsu_store_done_valid (store_done_valid),
+-        .lsu_store_done_rob_id(lsu_done_rob_id),
+-        .lsu_store_done_seq   (lsu_done_seq),
++        .lsu_done_valid       (load_done_valid || store_done_valid),
++        .lsu_done_rob_id      (lsu_done_rob_id),
+         .redirect_valid       (redirect_valid),
+         .redirect_seq         (redirect_seq),
+         .redirect_rob_id      (redirect_rob_id),
+         .rob_full             (rob_full),
++        .rob_empty            (rob_empty),
+         .rob_tail             (rob_tail),
+         .rob_head             (rob_head),
+         .store_at_head        (store_at_head),
+         .ecall_in_flight      (ecall_in_flight),
++        .rename_rs1           (dec.rs1),
++        .rename_rs2           (dec.rs2),
++        .rename_rs1_pr        (rename_rs1_pr),
++        .rename_rs2_pr        (rename_rs2_pr),
+         .squash_valid         (rob_squash_valid),
+         .squash_seq           (rob_squash_seq),
+-        .rebuild_rat_packed   (rebuild_rat_packed),
+-        .rebuild_free         (rebuild_free),
+-        .commit_free_valid    (commit_free_valid),
+-        .commit_old_prd       (commit_old_prd),
+         .dbg_reg_addr         (dbg_reg_addr),
+         .dbg_read_pr          (dbg_read_pr),
++        .pr_ready             (pr_ready),
++        .wb_valid             (wb_valid),
++        .wb_pr                (wb_pr),
++        .ecall_at_head        (ecall_at_head),
++        .exit_pr              (exit_pr),
++        .exit_data            (prf_read1_data),
++        .halt_ready           (halt_ready),
+         .dbg_retire_valid     (dbg_retire_valid),
+         .dbg_retire_pc        (dbg_retire_pc),
+         .dbg_retire_insn      (dbg_retire_insn),
+@@ -505,15 +656,27 @@
+     // ---------------------------------------------------------------
+     // Branch predictor
+     // ---------------------------------------------------------------
++    // Select a direction counter using the previous resolved outcome at
++    // this instruction index. An alternating branch can train a different
++    // counter for each outcome while stable branches use a single context.
++    logic [15:0] local_outcome;
++    always_ff @(posedge clk) begin
++        if (!rst_n)
++            local_outcome <= 16'b0;
++        else if (dbg_bp_resolve)
++            local_outcome[bp_update_pc[5:2]] <= bp_update_taken;
++    end
++    wire [31:0] lookup_key = fc_cpu_req_addr ^ {26'b0, local_outcome[fc_cpu_req_addr[5:2]], 5'b0};
++    wire [31:0] update_key = bp_update_pc ^ {26'b0, local_outcome[bp_update_pc[5:2]], 5'b0};
+     branch_predictor u_branch_predictor (
+         .clk            (clk),
+         .rst_n          (rst_n),
+-        .lookup_pc      (fc_cpu_req_addr),
++        .lookup_pc      (lookup_key),
+         .pred_taken     (pred_taken),
+         .pred_target    (pred_target),
+         .update_valid   (dbg_bp_resolve),
+-        .update_pc      (bp_update_pc),
+-        .update_taken   (bp_update_taken),
++        .update_pc      (update_key),
++        .update_taken   (bp_update_taken ^ update_backward),
+         .update_target  (bp_update_target)
+     );
+ 
+@@ -524,13 +687,13 @@
+         .clk            (clk),
+         .rst_n          (rst_n),
+         .halted         (halted),
+-        .flush          (flush),
+-        .flush_epoch    (flush_epoch),
+-        .cpu_req_valid  (fc_cpu_req_valid),
+-        .cpu_req_addr   (fc_cpu_req_addr),
++        .flush          (redirect_valid),
++        .flush_epoch    ({1'b0, ic_request_epoch}),
++        .cpu_req_valid  (ic_cpu_req_valid),
++        .cpu_req_addr   (ic_cpu_req_addr),
+         .cpu_req_ready  (fc_cpu_req_ready),
+-        .cpu_resp_valid (fc_cpu_resp_valid),
+-        .cpu_resp_data  (fc_cpu_resp_data),
++        .cpu_resp_valid (cache_word_valid),
++        .cpu_resp_data  (cache_word),
+         .mem_req_valid  (ic_mem_req_valid),
+         .mem_req_addr   (ic_mem_req_addr),
+         .mem_req_ready  (ic_mem_req_ready),
+@@ -541,20 +704,45 @@
+     // ---------------------------------------------------------------
+     // D-Cache
+     // ---------------------------------------------------------------
++    logic dc_store;
++    wire dc_cpu_req_we = lsu_cpu_req_ready ? lsu_cpu_req_we : dc_store;
++
++    // A squashed load can leave a refill running. Keep the accepted request
++    // type with that refill even if the LSQ has moved on to a store.
++    always_ff @(posedge clk) begin
++        if (!rst_n)
++            dc_store <= 1'b0;
++        else if (lsu_cpu_req_valid && lsu_cpu_req_ready)
++            dc_store <= lsu_cpu_req_we;
++    end
++
++    // Restart the oldest load on the handshake of its requested word.
++    // The blocking cache still completes every beat before accepting another
++    // operation. The LSU itself discards responses for a squashed request.
++    wire dc_response;
++    wire [31:0] dc_response_data;
++    logic [1:0] load_word;
++    always_ff @(posedge clk)
++        if (lsu_cpu_req_valid && lsu_cpu_req_ready)
++            load_word <= lsu_cpu_req_addr[3:2];
++    wire load_forward = dc_mem_req_valid && dc_mem_req_ready && !dc_mem_req_we &&
++                        !dc_store && dc_mem_req_addr[3:2] == load_word;
++    assign lsu_cpu_resp_valid = dc_response || load_forward;
++    assign lsu_cpu_resp_rdata = load_forward ? dc_mem_resp_data : dc_response_data;
+     dcache u_dcache (
+         .clk            (clk),
+         .rst_n          (rst_n),
+         .halted         (halted),
+-        .flush          (flush),
+-        .flush_epoch    (flush_epoch),
++        .flush          (redirect_valid),
++        .flush_epoch    (2'd0),
+         .cpu_req_valid  (lsu_cpu_req_valid),
+-        .cpu_req_we     (lsu_cpu_req_we),
++        .cpu_req_we     (dc_cpu_req_we),
+         .cpu_req_addr   (lsu_cpu_req_addr),
+         .cpu_req_wdata  (lsu_cpu_req_wdata),
+         .cpu_req_be     (lsu_cpu_req_be),
+         .cpu_req_ready  (lsu_cpu_req_ready),
+-        .cpu_resp_valid (lsu_cpu_resp_valid),
+-        .cpu_resp_rdata (lsu_cpu_resp_rdata),
++        .cpu_resp_valid (dc_response),
++        .cpu_resp_rdata (dc_response_data),
+         .mem_req_valid  (dc_mem_req_valid),
+         .mem_req_we     (dc_mem_req_we),
+         .mem_req_addr   (dc_mem_req_addr),
+@@ -566,35 +754,22 @@
+     );
+ 
+     // ---------------------------------------------------------------
+-    // External bus arbitration. The I-Cache has priority when the bus is
+-    // free; once the D-Cache has grabbed the bus for a whole burst, it keeps
+-    // it until the burst ends, so an in-flight request is never dropped.
+-    // ---------------------------------------------------------------
+-    logic d_locked;
+-    always_ff @(posedge clk) begin
+-        if (!rst_n)
+-            d_locked <= 1'b0;
+-        else if (d_locked) begin
+-            if (!dc_mem_req_valid)
+-                d_locked <= 1'b0;
+-        end else begin
+-            if (dc_mem_req_valid && !ic_mem_req_valid)
+-                d_locked <= 1'b1;
+-        end
+-    end
+-
+-    assign imem_valid        = ic_mem_req_valid && !d_locked;
++    // The external ports are independent. Let each cache finish an accepted
++    // refill even while the other port waits. ECALL waits for active bursts
++    // to drain so halting cannot truncate a valid request.
++    assign halt_ready = !ic_mem_req_valid && !dc_mem_req_valid;
++    assign imem_valid        = ic_mem_req_valid;
+     assign imem_addr         = ic_mem_req_addr;
+-    assign ic_mem_req_ready  = imem_ready && !d_locked;
++    assign ic_mem_req_ready  = imem_ready;
+     assign ic_mem_resp_valid = imem_valid & imem_ready;
+     assign ic_mem_resp_data  = imem_rdata;
+ 
+-    assign dmem_valid        = dc_mem_req_valid && !(ic_mem_req_valid && !d_locked);
++    assign dmem_valid        = dc_mem_req_valid;
+     assign dmem_we           = dc_mem_req_we;
+     assign dmem_addr         = dc_mem_req_addr;
+     assign dmem_wdata        = dc_mem_req_wdata;
+     assign dmem_be           = dc_mem_req_be;
+-    assign dc_mem_req_ready  = dmem_ready && !(ic_mem_req_valid && !d_locked);
++    assign dc_mem_req_ready  = dmem_ready;
+     assign dc_mem_resp_valid = dmem_valid & dmem_ready;
+     assign dc_mem_resp_data  = dmem_rdata;
+ 
+@@ -602,7 +777,8 @@
+     // OoO bypass: a younger ALU issues while an older load waits on the
+     // external D bus (dmem_valid high, dmem_ready low).
+     // ---------------------------------------------------------------
+-    assign dbg_ooo_bypass = issue_alu_valid && lsu_active_is_load &&
++    assign dbg_ooo_bypass = issue_alu_accept && lsu_active_is_load &&
++                            !lsu_cpu_req_valid && (lsu_done_seq < issue_stage_seq) &&
+                             dmem_valid && !dmem_ready;
+ 
+ endmodule
